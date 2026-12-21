@@ -20,6 +20,31 @@ async function join(name) {
 const del = (path, cookie) => fetch(base + path, { method: 'DELETE', headers: { cookie } })
 const get = async (path, cookie) => (await fetch(base + path, { headers: { cookie } })).json()
 
+// A tab with its live stream open. next(type) waits for the next call event of that type.
+async function listen(cookie, tab) {
+  const res = await fetch(`${base}/stream?tab=${tab}`, { headers: { cookie } })
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
+  await reader.read()
+  let text = ''
+  async function nextEvent() {
+    while (!text.includes('\n\n')) {
+      const { value, done } = await reader.read()
+      if (done) throw new Error('The stream closed')
+      text += value
+    }
+    const [event] = text.split('\n\n', 1)
+    text = text.slice(event.length + 2)
+    return JSON.parse(event.replace('data: ', ''))
+  }
+  async function next(type) {
+    for (;;) {
+      const event = await nextEvent()
+      if (event.call?.type === type) return event
+    }
+  }
+  return { next, nextEvent, close: () => reader.cancel() }
+}
+
 const harry = { name: 'Harry Potter', email: 'Harry@Hogwarts.example', password: 'caput draconis' }
 
 test('register, log out, log in', async () => {
@@ -29,7 +54,7 @@ test('register, log out, log in', async () => {
   const first = await post('/login', harry)
   assert.match(first.headers.get('set-cookie'), /HttpOnly; SameSite=Lax/)
   const cookie = sessionOf(first)
-  assert.deepEqual(await (await me(cookie)).json(), { id: 1, name: 'Harry Potter', email: 'harry@hogwarts.example' })
+  assert.deepEqual(await (await me(cookie)).json(), { id: 1, name: 'Harry Potter', email: 'harry@hogwarts.example', avatar: null, status: null, receipts: 1 })
 
   assert.equal((await post('/logout', {}, cookie)).status, 204)
   assert.equal((await me(cookie)).status, 401)
@@ -156,7 +181,7 @@ test('suggests people by letters and similar spelling', async () => {
   const [cho, cedric] = await Promise.all(['cho', 'cedric'].map(join))
   const search = async (q, cookie) => (await post('/people/search', { q }, cookie)).json()
   const cedricId = (await get('/me', cedric)).id
-  assert.deepEqual((await search('ced', cho))[0], { id: cedricId, name: 'cedric', email: 'c•••@hogwarts.example' })
+  assert.deepEqual((await search('ced', cho))[0], { id: cedricId, name: 'cedric', email: 'c•••@hogwarts.example', avatar: null })
   assert.ok(!(await search('cho', cho)).some((person) => person.name === 'cho'))
   assert.deepEqual(await search(' ', cho), [])
   assert.equal((await post('/people/search', { q: 'ced' })).status, 401)
@@ -182,7 +207,7 @@ test('delivers, protects and burns parcels', async () => {
   assert.equal(served.headers.get('x-content-type-options'), 'nosniff')
   assert.equal((await open(percy)).status, 404)
   assert.equal((await fetch(`${base}/files/${message.fileId}`)).status, 401)
-  assert.equal((await get('/conversations', george))[0].parcel, 1)
+  assert.equal((await get('/conversations', george))[0].parcel, 'application/octet-stream')
 
   assert.equal((await del(`/messages/${fredId}/${message.id}`, george)).status, 404)
   assert.equal((await del(`/messages/${georgeId}/${message.id}`, percy)).status, 404)
@@ -192,6 +217,13 @@ test('delivers, protects and burns parcels', async () => {
   const [burned] = await get(`/messages/${fredId}`, george)
   assert.deepEqual([burned.text, burned.deleted, burned.fileId], ['', 1, null])
   assert.equal((await get('/conversations', george))[0].unread, 0)
+
+  const howler = await (await send({ name: 'Howler.ogg', type: 'audio/ogg', data: Buffer.from('0123456789').toString('base64') })).json()
+  const listen = (range) => fetch(`${base}/files/${howler.message.fileId}`, { headers: { cookie: george, range } })
+  const piece = await listen('bytes=2-4')
+  assert.deepEqual([piece.status, piece.headers.get('content-type'), piece.headers.get('content-range'), await piece.text()], [206, 'audio/ogg', 'bytes 2-4/10', '234'])
+  assert.equal((await listen('bytes=50-')).status, 416)
+  assert.equal((await del(`/messages/${georgeId}/${howler.message.id}`, fred)).status, 200)
 
   const room = await (await post('/rooms', { name: 'Shop', crest: 'gryffindor' }, fred)).json()
   await post(`/rooms/${room.id}/members/${georgeId}`, {}, fred)
@@ -209,24 +241,26 @@ test('delivers, protects and burns parcels', async () => {
 test('blocks people and limits calls and sending', async () => {
   const [neville, gregory] = await Promise.all(['neville', 'gregory'].map(join))
   const [nevilleId, gregoryId] = [(await get('/me', neville)).id, (await get('/me', gregory)).id]
-  const ring = () => post(`/calls/${nevilleId}`, { id: 'c1', type: 'ring' }, gregory)
+  const phone = await listen(gregory, 'gregory-tab')
+  const ring = () => post('/calls', { person: nevilleId, tab: 'gregory-tab' }, gregory)
   const write = () => post(`/messages/${nevilleId}`, { text: 'hi' }, gregory)
 
   assert.equal((await write()).status, 201)
   assert.equal((await ring()).status, 403) // no reply yet
   await post(`/messages/${gregoryId}`, { text: 'What?' }, neville)
   assert.equal((await ring()).status, 409) // offline
-  const stream = await fetch(`${base}/stream`, { headers: { cookie: neville } })
-  const reader = stream.body.pipeThrough(new TextDecoderStream()).getReader()
-  await reader.read()
-  assert.equal((await ring()).status, 204)
-  assert.equal(JSON.parse((await reader.read()).value.replace('data: ', '')).call.type, 'ring')
-  assert.equal((await post(`/calls/${nevilleId}`, { id: 'c1', type: 'explode' }, gregory)).status, 400)
-  await reader.cancel()
+  assert.equal((await get('/calls', neville))[0].state, 'missed')
+  const bell = await listen(neville, 'neville-tab')
+  const { id } = await (await ring()).json()
+  assert.equal((await bell.next('ring')).person.name, 'gregory')
+  assert.equal((await post(`/calls/${id}`, { type: 'explode', tab: 'gregory-tab' }, gregory)).status, 400)
 
   assert.equal((await post(`/blocks/${gregoryId}`, {}, neville)).status, 204)
+  await bell.next('end') // blocking stops the ringing
+  await bell.close()
   assert.equal((await write()).status, 404)
   assert.equal((await ring()).status, 404)
+  await phone.close()
   assert.equal((await post(`/messages/${gregoryId}`, { text: 'hi' }, neville)).status, 403)
   const room = await (await post('/rooms', { name: 'Den', crest: 'slytherin' }, gregory)).json()
   assert.equal((await post(`/rooms/${room.id}/members/${nevilleId}`, {}, gregory)).status, 404)
@@ -256,6 +290,208 @@ test('changes name and password', async () => {
   assert.equal((await me(elsewhere)).status, 401)
   assert.equal((await post('/login', account)).status, 401)
   assert.equal((await post('/login', { ...account, password: 'a new sock' })).status, 200)
+})
+
+test('rings, connects and records calls', async () => {
+  const names = ['parvati', 'padma', 'lavender', 'zabini']
+  const [parvati, padma, lavender, zabini] = await Promise.all(names.map(join))
+  const ids = await Promise.all([parvati, padma, lavender].map(async (cookie) => (await get('/me', cookie)).id))
+  await post(`/messages/${ids[1]}`, { text: 'hi' }, parvati)
+  await post(`/messages/${ids[0]}`, { text: 'hi' }, padma)
+  const [a, b, c] = await Promise.all([listen(parvati, 'a'), listen(padma, 'b'), listen(lavender, 'c')])
+  const act = (id, type, tab, cookie, extra) => post(`/calls/${id}`, { type, tab, ...extra }, cookie)
+
+  assert.equal((await post('/calls', { person: ids[1], tab: 'b' }, parvati)).status, 409) // not their tab
+  const pair = await (await post('/calls', { person: ids[1], tab: 'a', video: true }, parvati)).json()
+  await b.next('ring')
+  assert.equal((await act(pair.id, 'join', 'c', lavender)).status, 404)
+  assert.equal((await act(pair.id, 'signal', 'b', padma, { to: 'a' })).status, 409) // not in it yet
+  const joined = await (await act(pair.id, 'join', 'b', padma)).json()
+  assert.deepEqual(joined.people.map(({ tab, person }) => [tab, person.name]), [['a', 'parvati']])
+  assert.equal((await a.next('joined')).call.tab, 'b')
+  await act(pair.id, 'signal', 'b', padma, { to: 'a', candidate: 'x' })
+  assert.deepEqual((await a.next('signal')).call, { id: pair.id, type: 'signal', tab: 'b', candidate: 'x' })
+  await act(pair.id, 'leave', 'a', parvati)
+  await Promise.all([a.next('end'), b.next('end')])
+  assert.equal((await act(pair.id, 'join', 'b', padma)).status, 404)
+  const [record] = await get('/calls', padma)
+  assert.deepEqual([record.chat.name, record.video, record.mine, record.state], ['parvati', 1, 0, 'joined'])
+  assert.ok(record.answeredAt && record.endedAt)
+
+  const refused = await (await post('/calls', { person: ids[1], tab: 'a' }, parvati)).json()
+  await b.next('ring')
+  await act(refused.id, 'decline', 'b', padma)
+  assert.equal((await a.next('end')).call.reason, 'decline')
+  assert.equal((await get('/calls', padma))[0].state, 'declined')
+
+  const room = await (await post('/rooms', { name: 'Divination', crest: 'gryffindor' }, parvati)).json()
+  for (const id of ids.slice(1)) await post(`/rooms/${room.id}/members/${id}`, {}, parvati)
+  assert.equal((await post('/calls', { room: room.id, tab: 'z' }, zabini)).status, 409)
+  const group = await (await post('/calls', { room: room.id, tab: 'a' }, parvati)).json()
+  assert.equal((await b.next('ring')).room.name, 'Divination')
+  await act(group.id, 'decline', 'b', padma) // the others carry on
+  assert.equal((await get('/rooms', padma))[0].calling, false) // a call without video
+  await act(group.id, 'join', 'c', lavender)
+  const late = await (await post('/calls', { room: room.id, tab: 'b' }, padma)).json()
+  assert.deepEqual([late.id, late.people.length], [group.id, 2])
+  await act(group.id, 'leave', 'a', parvati)
+  assert.equal((await b.next('left')).call.tab, 'a')
+  await c.next('left')
+
+  // Being removed from the room also ends your part in its call.
+  assert.equal((await del(`/rooms/${room.id}/members/${ids[2]}`, padma)).status, 403)
+  assert.equal((await del(`/rooms/${room.id}/members/${ids[0]}`, parvati)).status, 404)
+  assert.equal((await del(`/rooms/${room.id}/members/${ids[2]}`, parvati)).status, 204)
+  assert.equal((await c.next('left')).call.tab, 'c')
+  assert.equal((await c.nextEvent()).removedBy, 'parvati')
+  assert.equal((await act(group.id, 'join', 'c', lavender)).status, 404)
+  assert.deepEqual(await get('/rooms', lavender), [])
+  assert.deepEqual((await get(`/rooms/${room.id}/members`, padma)).map((person) => person.name), ['parvati', 'padma'])
+
+  // The keys pass on when the keeper leaves.
+  await post(`/rooms/${room.id}/leave`, {}, parvati)
+  assert.equal((await get(`/rooms/${room.id}/members`, padma))[0].name, 'padma')
+  await act(group.id, 'leave', 'b', padma)
+  assert.equal((await get('/rooms', padma))[0].calling, undefined)
+  await Promise.all([a, b, c].map((tab) => tab.close()))
+})
+
+test('shows a picture and forgets a deleted account', async () => {
+  const [bill, fleur, viktor] = await Promise.all(['bill', 'fleur', 'viktor'].map(join))
+  const [billId, fleurId] = [(await get('/me', bill)).id, (await get('/me', fleur)).id]
+  const jpeg = Buffer.from('ffd8ffe0', 'hex')
+  const picture = (data) => post('/account/picture', { data: data.toString('base64') }, bill)
+  assert.equal((await picture(Buffer.from('<svg onload=alert(1)>'))).status, 400)
+  assert.equal((await picture(Buffer.concat([jpeg, Buffer.alloc(300 * 1024)]))).status, 400)
+  assert.equal((await picture(jpeg)).status, 204)
+  const { avatar } = await get('/me', bill)
+  const image = await fetch(`${base}/avatars/${avatar}`, { headers: { cookie: fleur } })
+  assert.equal(image.headers.get('content-type'), 'image/jpeg')
+  assert.deepEqual(Buffer.from(await image.arrayBuffer()), jpeg)
+  assert.equal((await fetch(`${base}/avatars/${avatar}`)).status, 401)
+  await del('/account/picture', bill)
+  assert.equal((await fetch(`${base}/avatars/${avatar}`, { headers: { cookie: fleur } })).status, 404)
+
+  const shared = await (await post('/rooms', { name: 'Shell Cottage', crest: 'ravenclaw' }, bill)).json()
+  await post(`/rooms/${shared.id}/members/${fleurId}`, {}, bill)
+  const alone = await (await post('/rooms', { name: 'Gringotts', crest: 'ravenclaw' }, bill)).json()
+  await post(`/messages/${fleurId}`, { text: 'hello' }, bill)
+  for (const text of ['one', 'two']) await post(`/rooms/${shared.id}/messages`, { text }, bill)
+  await post(`/rooms/${shared.id}/messages/read`, {}, fleur)
+
+  const tab = await listen(fleur, 'fleur-tab')
+  assert.equal((await post('/account/delete', { password: 'wrong' }, bill)).status, 403)
+  assert.equal((await post('/account/delete', { password: 'alohomora' }, bill)).status, 204)
+  assert.equal((await tab.nextEvent()).gone, billId)
+  await tab.close()
+  assert.equal((await me(bill)).status, 401)
+  assert.deepEqual(await get('/conversations', fleur), [])
+  assert.deepEqual(await get(`/rooms/${shared.id}/messages`, fleur), [])
+  assert.equal(db.prepare('SELECT count(*) AS n FROM rooms WHERE id = ?').get(alone.id).n, 0)
+
+  // Fleur is now the keeper, and new messages still count as unread for her.
+  await post(`/rooms/${shared.id}/members/${(await get('/me', viktor)).id}`, {}, fleur)
+  await post(`/rooms/${shared.id}/messages`, { text: 'three' }, viktor)
+  assert.equal((await get('/rooms', fleur))[0].unread, 1)
+
+  db.prepare('DELETE FROM users WHERE id > ?').run(billId) // even as the newest account, the id is not given out again
+  assert.ok((await get('/me', await join('charlie'))).id > billId)
+})
+
+test('replies, reacts and shows what was read', async () => {
+  const [hannah, ernie, susan] = await Promise.all(['hannah', 'ernie', 'susan'].map(join))
+  const [hannahId, ernieId, susanId] = await Promise.all([hannah, ernie, susan].map(async (cookie) => (await get('/me', cookie)).id))
+  const write = async (text, replyTo) => (await post(`/messages/${ernieId}`, { text, replyTo }, hannah)).json()
+  const thread = () => get(`/messages/${ernieId}`, hannah)
+  const read = () => post(`/messages/${hannahId}/read`, {}, ernie)
+
+  const { message: first } = await write('one')
+  const { message: answer } = await write('two', first.id)
+  assert.deepEqual([answer.reply.text, answer.reply.from], ['one', 'hannah'])
+  assert.equal((await post(`/messages/${susanId}`, { text: 'psst', replyTo: first.id }, hannah)).status, 404) // another chat
+
+  const reactTo = (id, emoji, cookie, person = hannahId) => post(`/messages/${person}/${id}/reaction`, { emoji }, cookie)
+  assert.equal((await reactTo(first.id, '<b>', ernie)).status, 400)
+  assert.equal((await reactTo(first.id, '⚡', susan)).status, 404)
+  assert.equal((await reactTo(first.id, '⚡', ernie)).status, 204)
+  assert.equal((await reactTo(first.id, '❤️', ernie)).status, 204)
+  assert.deepEqual((await thread())[0].reactions, [{ emoji: '❤️', name: 'ernie', userId: ernieId }])
+  await reactTo(first.id, null, ernie)
+  assert.deepEqual((await thread())[0].reactions, [])
+
+  assert.equal((await thread())[0].delivered, 0)
+  const tab = await listen(hannah, 'hannah-tab')
+  const reader = await listen(ernie, 'ernie-tab')
+  assert.equal((await tab.nextEvent()).refresh, true)
+  assert.deepEqual((await thread()).map((m) => [m.delivered, m.seen]), [[1, 0], [1, 0]]) // connected, not read yet
+  await read()
+  assert.equal((await tab.nextEvent()).refresh, true)
+  await tab.close()
+  assert.deepEqual((await thread()).map((m) => m.seen), [1, 1])
+  await post('/account/receipts', { on: false }, ernie)
+  assert.equal((await write('three')).message.delivered, 1)
+  await reader.close()
+  await read()
+  await post('/account/receipts', { on: true }, ernie)
+  assert.equal((await thread())[2].seen, 0) // read while receipts were off stays private
+  assert.equal((await get('/conversations', ernie))[0].unread, 0)
+  await post('/account/receipts', { on: false }, hannah)
+  assert.equal((await thread())[0].seen, 0) // hiding yours hides theirs
+  await post('/account/receipts', { on: true }, hannah)
+
+  await reactTo(first.id, '⚡', ernie)
+  await del(`/messages/${ernieId}/${first.id}`, hannah)
+  const [burned, quoting] = await thread()
+  assert.deepEqual([burned.reactions, quoting.reply.text, quoting.reply.deleted], [[], '', 1])
+
+  const room = `/rooms/${(await (await post('/rooms', { name: 'Kitchens', crest: 'hufflepuff' }, hannah)).json()).id}`
+  await post(`${room}/members/${ernieId}`, {}, hannah)
+  const { message: note } = await (await post(`${room}/messages`, { text: 'tea' }, hannah)).json()
+  const inRoom = async () => (await get(`${room}/messages`, hannah))[0]
+  assert.deepEqual([(await inRoom()).delivered, (await inRoom()).seen], [0, 0])
+  await (await listen(ernie, 'ernie-again')).close()
+  assert.equal((await inRoom()).delivered, 1)
+  await post(`${room}/messages/read`, {}, ernie)
+  assert.equal((await inRoom()).seen, 1)
+  assert.equal((await post(`${room}/messages/${note.id}/reaction`, { emoji: '😂' }, susan)).status, 404)
+  assert.equal((await post(`${room}/messages/${note.id}/reaction`, { emoji: '😂' }, ernie)).status, 204)
+  assert.equal((await inRoom()).reactions[0].emoji, '😂')
+  assert.equal((await (await post(`${room}/messages`, { text: 'yes', replyTo: note.id }, ernie)).json()).message.reply.from, 'hannah')
+})
+
+test('keeps memories for a day and shows whereabouts', async () => {
+  const [tonks, remus, sirius] = await Promise.all(['tonks', 'remus', 'sirius'].map(join))
+  const [tonksId, remusId] = [(await get('/me', tonks)).id, (await get('/me', remus)).id]
+  await post(`/messages/${remusId}`, { text: 'wotcher' }, tonks)
+  await post(`/messages/${tonksId}`, { text: 'hello?' }, sirius) // writing to Tonks does not show you Tonks's memories
+  const photo = Buffer.from('ffd8ffe0', 'hex').toString('base64')
+  assert.equal((await post('/memories', { text: ' ' }, tonks)).status, 400)
+  assert.equal((await post('/memories', { media: Buffer.from('<svg>').toString('base64') }, tonks)).status, 400)
+  assert.equal((await post('/memories', { text: 'pink hair', media: photo }, tonks)).status, 204)
+
+  const [memory] = await get('/memories', remus)
+  assert.deepEqual([memory.text, memory.type, memory.person.name], ['pink hair', 'image/jpeg', 'tonks'])
+  assert.deepEqual(await get('/memories', sirius), [])
+  const picture = async (cookie) => (await fetch(`${base}/memories/${memory.id}/media`, { headers: { cookie } })).status
+  assert.deepEqual([await picture(remus), await picture(sirius)], [200, 404])
+  const video = Buffer.concat([Buffer.from('00000018', 'hex'), Buffer.from('ftypmp42'), Buffer.alloc(11 * 1024 * 1024)]) // heavier than a parcel may be
+  assert.equal((await post('/memories', { media: video.toString('base64') }, tonks)).status, 204)
+  const film = (await get('/memories', remus))[1]
+  const piece = await fetch(`${base}/memories/${film.id}/media`, { headers: { cookie: remus, range: 'bytes=4-7' } })
+  assert.deepEqual([piece.status, piece.headers.get('content-type'), await piece.text()], [206, 'video/mp4', 'ftyp'])
+  await post(`/blocks/${remusId}`, {}, tonks)
+  assert.equal(await picture(remus), 404)
+  await del(`/blocks/${remusId}`, tonks)
+  assert.equal((await del(`/memories/${memory.id}`, remus)).status, 404)
+
+  db.prepare('UPDATE memories SET created_at = created_at - ?').run(24 * 60 * 60 * 1000)
+  assert.deepEqual([await get('/memories', remus), await picture(tonks)], [[], 404])
+
+  assert.equal((await post('/account/status', { status: 'In Narnia' }, tonks)).status, 400)
+  assert.equal((await post('/account/status', { status: 'In Diagon Alley' }, tonks)).status, 204)
+  assert.equal((await get('/conversations', remus))[0].status, 'In Diagon Alley')
+  await post('/account/status', { status: '' }, tonks)
+  assert.equal((await get('/conversations', remus))[0].status, null)
 })
 
 test('stops password guessing on one account only', async () => {
