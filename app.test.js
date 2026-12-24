@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict'
 import { after, test } from 'node:test'
+import { MongoMemoryServer } from 'mongodb-memory-server'
 import { createApp, matchScore } from './app.js'
 
-const { app, db } = createApp(':memory:')
+const mongod = await MongoMemoryServer.create()
+const { app, db, client } = await createApp(mongod.getUri('owl-post-test'))
 const server = app.listen(0)
-const base = `http://localhost:${server.address().port}/api`
-after(() => server.close())
+const root = `http://localhost:${server.address().port}`
+const base = `${root}/api/v1`
+after(async () => {
+  server.closeAllConnections()
+  server.close()
+  await client.close()
+  await mongod.stop()
+})
 
 const post = (path, body, cookie = '') =>
   fetch(base + path, { method: 'POST', headers: { 'Content-Type': 'application/json', cookie }, body: JSON.stringify(body) })
@@ -63,15 +71,15 @@ test('register, log out, log in', async () => {
   assert.equal(loggedIn.status, 200)
   assert.equal((await me(sessionOf(loggedIn))).status, 200)
 
-  db.exec('UPDATE sessions SET expires_at = 1')
+  await db.collection('sessions').updateMany({}, { $set: { expiresAt: new Date(1) } })
   assert.equal((await me(sessionOf(loggedIn))).status, 401)
 })
 
-test('stores neither the password nor the session token', () => {
-  const dump = JSON.stringify([db.prepare('SELECT * FROM users').all(), db.prepare('SELECT * FROM sessions').all()])
+test('stores neither the password nor the session token', async () => {
+  const dump = JSON.stringify([await db.collection('users').find().toArray(), await db.collection('sessions').find().toArray()])
   assert.ok(!dump.includes(harry.password))
-  assert.match(db.prepare('SELECT password_hash FROM users').get().password_hash, /^[0-9a-f]{32}:[0-9a-f]{128}$/)
-  assert.match(db.prepare('SELECT token_hash FROM sessions').get().token_hash, /^[0-9a-f]{64}$/)
+  assert.match((await db.collection('users').findOne()).passwordHash, /^[0-9a-f]{32}:[0-9a-f]{128}$/)
+  assert.match((await db.collection('sessions').findOne())._id, /^[0-9a-f]{64}$/)
 })
 
 test('rejects bad input', async () => {
@@ -166,7 +174,7 @@ test('keeps a common room to its members', async () => {
   assert.equal((await fetch(`${base}${path}/messages`, { headers: { cookie: seamus } })).status, 404)
   assert.equal((await get(`${path}/messages`, minerva)).length, 2)
   await post(`${path}/leave`, {}, minerva)
-  assert.equal(db.prepare('SELECT count(*) AS n FROM room_messages').get().n, 0)
+  assert.equal(await db.collection('room_messages').countDocuments(), 0)
 })
 
 test('suggests people by letters and similar spelling', async () => {
@@ -235,7 +243,8 @@ test('delivers, protects and burns parcels', async () => {
   await post(`/rooms/${room.id}/leave`, {}, george)
   assert.equal((await roomFile(george)).status, 404)
   await post(`/rooms/${room.id}/leave`, {}, fred)
-  assert.equal(db.prepare('SELECT count(*) AS n FROM files').get().n, 0)
+  assert.equal(await db.collection('blobs.files').countDocuments(), 0)
+  assert.equal(await db.collection('blobs.chunks').countDocuments(), 0)
 })
 
 test('blocks people and limits calls and sending', async () => {
@@ -387,14 +396,14 @@ test('shows a picture and forgets a deleted account', async () => {
   assert.equal((await me(bill)).status, 401)
   assert.deepEqual(await get('/conversations', fleur), [])
   assert.deepEqual(await get(`/rooms/${shared.id}/messages`, fleur), [])
-  assert.equal(db.prepare('SELECT count(*) AS n FROM rooms WHERE id = ?').get(alone.id).n, 0)
+  assert.equal(await db.collection('rooms').countDocuments({ _id: alone.id }), 0)
 
   // Fleur is now the keeper, and new messages still count as unread for her.
   await post(`/rooms/${shared.id}/members/${(await get('/me', viktor)).id}`, {}, fleur)
   await post(`/rooms/${shared.id}/messages`, { text: 'three' }, viktor)
   assert.equal((await get('/rooms', fleur))[0].unread, 1)
 
-  db.prepare('DELETE FROM users WHERE id > ?').run(billId) // even as the newest account, the id is not given out again
+  await db.collection('users').deleteMany({ _id: { $gt: billId } }) // even as the newest account, the id is not given out again
   assert.ok((await get('/me', await join('charlie'))).id > billId)
 })
 
@@ -484,14 +493,23 @@ test('keeps memories for a day and shows whereabouts', async () => {
   await del(`/blocks/${remusId}`, tonks)
   assert.equal((await del(`/memories/${memory.id}`, remus)).status, 404)
 
-  db.prepare('UPDATE memories SET created_at = created_at - ?').run(24 * 60 * 60 * 1000)
+  await db.collection('memories').updateMany({}, { $inc: { createdAt: -24 * 60 * 60 * 1000 } })
   assert.deepEqual([await get('/memories', remus), await picture(tonks)], [[], 404])
 
-  assert.equal((await post('/account/status', { status: 'In Narnia' }, tonks)).status, 400)
-  assert.equal((await post('/account/status', { status: 'In Diagon Alley' }, tonks)).status, 204)
-  assert.equal((await get('/conversations', remus))[0].status, 'In Diagon Alley')
+  assert.equal((await post('/account/status', { status: 'x'.repeat(61) }, tonks)).status, 400)
+  assert.equal((await post('/account/status', { status: ' Hiding from Filch\u202e ' }, tonks)).status, 204)
+  assert.equal((await get('/conversations', remus))[0].status, 'Hiding from Filch')
   await post('/account/status', { status: '' }, tonks)
   assert.equal((await get('/conversations', remus))[0].status, null)
+})
+
+test('answers health checks and unknown paths', async () => {
+  const health = await fetch(`${root}/health`)
+  assert.equal(health.status, 200)
+  assert.deepEqual([(await health.json()).status, health.headers.get('cache-control')], ['ok', 'no-store'])
+  assert.equal((await fetch(`${root}/api/me`)).status, 404) // only the versioned API exists
+  const unknown = await fetch(`${root}/nowhere`)
+  assert.deepEqual([unknown.status, (await unknown.json()).error], [404, 'There is no such path in the castle.'])
 })
 
 test('stops password guessing on one account only', async () => {

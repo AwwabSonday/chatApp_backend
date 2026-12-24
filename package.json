@@ -6,11 +6,21 @@
     "node": ">=22.13"
   },
   "scripts": {
-    "dev": "node --watch server.js",
-    "start": "node server.js",
-    "test": "node --test"
+    "dev": "node --env-file-if-exists=.env --watch server.js",
+    "start": "node --env-file-if-exists=.env server.js",
+    "test": "node --test",
+    "migrate": "node --env-file-if-exists=.env migrate-from-sqlite.js"
   },
   "dependencies": {
-    "express": "^5.3.0"
+    "express": "^5.3.0",
+    "mongodb": "^8.0.0"
+  },
+  "devDependencies": {
+    "mongodb-memory-server": "^12.1.0"
+  },
+  "config": {
+    "mongodbMemoryServer": {
+      "version": "8.2.6"
+    }
   }
 }
